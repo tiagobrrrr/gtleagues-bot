@@ -124,7 +124,8 @@ def head_to_head():
     p1 = request.args.get("p1", "")
     p2 = request.args.get("p2", "")
     result = analyzer.h2h_stats(p1, p2) if (p1 and p2 and p1 != p2) else None
-    return render_template("head_to_head.html", nicknames=nicknames, p1=p1, p2=p2, result=result)
+    return render_template("head_to_head.html", nicknames=nicknames, p1=p1, p2=p2, result=result,
+                           h2h_pages=analyzer.h2h_pages())
 
 @app.route("/charts")
 def charts():
@@ -224,14 +225,32 @@ def download_excel_h2h():
 
 @app.route("/download/excel/all-h2h")
 def download_excel_all_h2h():
-    """Download de TODOS os confrontos sem precisar selecionar player."""
+    """
+    Confrontos: uma aba por player da casa, em arquivos de ate 5000 partidas.
+    ?page=1, ?page=2 ... cada arquivo tem players diferentes (sem repeticao).
+    """
     try:
-        matches = Match.query.filter(Match.home_score.isnot(None))                              .order_by(Match.kickoff.desc()).all()
-        if not matches:
+        page = max(1, int(request.args.get("page", 1)))
+        pages = analyzer.h2h_pages()
+        if not pages:
             return "Nenhuma partida coletada.", 404
-        logger.info(f"Gerando Excel H2H com {len(matches)} partidas...")
-        xlsx  = build_excel_all_h2h(matches)
-        fname = f"gtscout_todos_confrontos_{now_br().strftime('%Y-%m-%d_%H-%M')}.xlsx"
+        if page > len(pages):
+            return f"Página {page} não existe. Total: {len(pages)} páginas.", 404
+
+        players = pages[page - 1]["players"]
+        matches = (Match.query
+                   .filter(Match.home_score.isnot(None),
+                           Match.away_score.isnot(None),
+                           Match.home_nickname.in_(players))
+                   .order_by(Match.kickoff.desc()).all())
+        by_player = {p: [] for p in players}
+        for m in matches:
+            by_player[m.home_nickname].append(m)
+
+        logger.info(f"Gerando Excel confrontos pag {page}/{len(pages)}: "
+                    f"{len(players)} players, {len(matches)} partidas")
+        xlsx  = build_excel_all_h2h(by_player)
+        fname = f"gtscout_confrontos_pag{page}de{len(pages)}_{now_br().strftime('%Y-%m-%d')}.xlsx"
         resp = make_response(xlsx)
         resp.headers["Content-Type"]        = XLSX_MIME
         resp.headers["Content-Disposition"] = f"attachment; filename={fname}"

@@ -4,6 +4,7 @@ Exportações separadas por aba/contexto.
 """
 
 import os
+import re
 import io
 import smtplib
 import logging
@@ -420,29 +421,132 @@ def send_excel_email(matches, recipient: str = None):
 # ──────────────────────────────────────────────────────────────
 # 5. Todos os confrontos (H2H completo — sem filtro de player)
 # ──────────────────────────────────────────────────────────────
-def build_excel_all_h2h(matches_list) -> bytes:
-    """Planilha com todos os confrontos — versão otimizada (write_only)."""
-    from openpyxl import Workbook as WB
-    wb = WB(write_only=True)
-    ws = wb.create_sheet("Todos os Confrontos")
-    ws.append(["#", "Data", "Temporada", "Player Casa", "Gols Casa",
-               "Gols Visit.", "Player Visitante", "Vencedor"])
+def _safe_sheet_name(name, used):
+    """Nome de aba válido no Excel: até 31 chars, sem []:*?/\\ e único."""
+    base = re.sub(r"[\[\]\:\*\?\/\\]", "-", (name or "Sem nome").strip()).strip("'")[:31]
+    if not base or base.lower() == "history":
+        base = "Player"
+    cand, i = base, 2
+    while cand.lower() in used:
+        suf = f" ({i})"
+        cand = base[:31 - len(suf)] + suf
+        i += 1
+    used.add(cand.lower())
+    return cand
 
-    for i, m in enumerate(matches_list, 1):
-        hs, as_ = m.home_score, m.away_score
-        if hs is None or as_ is None:
-            res = "—"
-        elif hs > as_:
-            res = m.home_nickname or "Casa"
-        elif hs < as_:
-            res = m.away_nickname or "Visit."
-        else:
-            res = "Empate"
-        kickoff = (m.kickoff or "")[:16].replace("T", " ")
-        ws.append([
-            i, kickoff, m.season_name or "",
-            m.home_nickname or "", hs if hs is not None else "",
-            as_ if as_ is not None else "", m.away_nickname or "", res
-        ])
+
+def build_excel_all_h2h(matches_by_player) -> bytes:
+    """
+    Planilha de confrontos: UMA ABA POR PLAYER DA CASA.
+    matches_by_player: {nickname: [Match, ...]} (só jogos em que ele foi a casa).
+    - Resultado do ponto de vista do player da casa: Vitória / Derrota / Empate
+    - Linha inteira verde (vitória), vermelha (derrota) ou amarela (empate)
+    - Texto centralizado; bloco de médias (só do player da casa) em L:N
+    """
+    from openpyxl import Workbook as WB
+    from openpyxl.cell import WriteOnlyCell
+
+    wb = WB(write_only=True)
+
+    F_WIN  = PatternFill("solid", fgColor="92D050")
+    F_LOSE = PatternFill("solid", fgColor="FF0000")
+    F_DRAW = PatternFill("solid", fgColor="FFFF00")
+    F_HDR  = PatternFill("solid", fgColor="D9D9D9")
+    FT     = Font(name="Calibri", size=11)
+    FT_B   = Font(name="Calibri", size=11, bold=True)
+    CENTER = Alignment(horizontal="center", vertical="center")
+
+    headers = ["#", "Data", "Temporada", "Player Casa", "Time Casa",
+               "Gols Casa", "Gols Visit.", "Player Visitante", "Time Visitante", "Resultado"]
+    widths = [6, 17, 28, 16, 18, 10, 11, 16, 18, 12, 3, 26, 12, 12]
+
+    used = set()
+    wrote_any = False
+
+    for nick, games in matches_by_player.items():
+        ws = wb.create_sheet(_safe_sheet_name(nick, used))
+        wrote_any = True
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+        ws.freeze_panes = "A2"
+
+        def cell(v, fill=None, font=FT, fmt=None):
+            c = WriteOnlyCell(ws, value=v)
+            c.font = font
+            c.alignment = CENTER
+            if fill is not None:
+                c.fill = fill
+            if fmt:
+                c.number_format = fmt
+            return c
+
+        # ---- linhas de dados + contagem de resultados (só player da casa) ----
+        rows = []
+        win = lose = draw = 0
+        gf = ga = 0
+        for g in games:
+            hs, as_ = g.home_score, g.away_score
+            if hs is None or as_ is None:
+                continue
+            if hs > as_:
+                res, fill = "Vitória", F_WIN
+                win += 1
+            elif hs < as_:
+                res, fill = "Derrota", F_LOSE
+                lose += 1
+            else:
+                res, fill = "Empate", F_DRAW
+                draw += 1
+            gf += hs
+            ga += as_
+            kickoff = (g.kickoff or "")[:16].replace("T", " ")
+            rows.append([
+                len(rows) + 1, kickoff, g.season_name or "", g.home_nickname or "",
+                g.home_team or "", hs, as_, g.away_nickname or "",
+                g.away_team or "", res,
+            ] + [fill])  # último item = cor da linha
+        n = len(rows)
+
+        # ---- bloco de médias (L:N) ----
+        def pct(x):
+            return (x / n) if n else 0
+        stats = {
+            0: [("Player casa", F_HDR, FT_B, None), (nick, F_HDR, FT_B, None), None],
+            1: [("Jogos como casa", None, FT, None), (n, None, FT, None), None],
+            3: [("Resultado", F_HDR, FT_B, None), ("Qtd", F_HDR, FT_B, None), ("Média (%)", F_HDR, FT_B, None)],
+            4: [("Vitórias", F_WIN, FT, None), (win, F_WIN, FT, None), (pct(win), F_WIN, FT, "0.0%")],
+            5: [("Derrotas", F_LOSE, FT, None), (lose, F_LOSE, FT, None), (pct(lose), F_LOSE, FT, "0.0%")],
+            6: [("Empates", F_DRAW, FT, None), (draw, F_DRAW, FT, None), (pct(draw), F_DRAW, FT, "0.0%")],
+            8: [("Média de gols marcados", None, FT, None), (round(gf / n, 2) if n else 0, None, FT, "0.00"), None],
+            9: [("Média de gols sofridos", None, FT, None), (round(ga / n, 2) if n else 0, None, FT, "0.00"), None],
+        }
+
+        def stat_cells(r):
+            spec = stats.get(r)
+            out = []
+            for i in range(3):
+                s = spec[i] if spec else None
+                if s is None:
+                    out.append(None)
+                else:
+                    v, fill, font, fmt = s
+                    out.append(cell(v, fill, font, fmt))
+            return out
+
+        # cabeçalho (linha 1)
+        ws.append([cell(h, F_HDR, FT_B) for h in headers] + [None] + stat_cells(0))
+        # linhas seguintes: dados e/ou bloco de médias
+        total_rows = max(n, 9)
+        for r in range(1, total_rows + 1):
+            if r <= n:
+                *vals, fill = rows[r - 1]
+                left = [cell(v, fill) for v in vals]
+            else:
+                left = [None] * 10
+            ws.append(left + [None] + stat_cells(r))
+
+    if not wrote_any:
+        ws = wb.create_sheet("Sem dados")
+        ws.append(["Nenhuma partida coletada."])
 
     return _to_bytes(wb)

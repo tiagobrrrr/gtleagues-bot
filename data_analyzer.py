@@ -141,3 +141,33 @@ class DataAnalyzer:
     def get_most_games(self, limit=10):
         stats = self.avg_goals_individual()
         return sorted(stats, key=lambda x: x["games_played"], reverse=True)[:limit]
+
+    def h2h_pages(self, limit=5000):
+        """
+        Divide os players da casa em arquivos de até `limit` partidas.
+        Um player nunca é dividido entre arquivos, então nao ha repeticao.
+        Retorna [{page, players, matches, first, last}, ...].
+        """
+        rows = (db.session.query(Match.home_nickname, func.count(Match.id))
+                .filter(Match.home_score.isnot(None),
+                        Match.away_score.isnot(None),
+                        Match.home_nickname.isnot(None),
+                        Match.home_nickname != "")
+                .group_by(Match.home_nickname).all())
+        rows.sort(key=lambda r: (r[0] or "").lower())
+
+        pages, cur, cur_n = [], [], 0
+        for nick, n in rows:
+            if cur and cur_n + n > limit:
+                pages.append({"players": cur, "matches": cur_n})
+                cur, cur_n = [], 0
+            cur.append(nick)
+            cur_n += n
+        if cur:
+            pages.append({"players": cur, "matches": cur_n})
+
+        for i, p in enumerate(pages, 1):
+            p["page"] = i
+            p["first"] = p["players"][0]
+            p["last"] = p["players"][-1]
+        return pages

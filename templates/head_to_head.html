@@ -4,9 +4,21 @@
 {% block content %}
 <div class="flex items-center justify-between mb-2">
   <h1 class="page-title">⚔️ Confronto Direto (Head-to-Head)</h1>
-  <a href="/download/excel/all-h2h" class="btn btn-green">
-    ⬇ Baixar Todos os Confrontos
-  </a>
+</div>
+
+<div class="card mb-2">
+  <div style="color:var(--muted); font-size:.85rem; margin-bottom:.6rem;">
+    ⬇ Baixar todos os confrontos (uma aba por player da casa, até 5000 partidas por arquivo):
+  </div>
+  <div style="display:flex; gap:.5rem; flex-wrap:wrap;">
+    {% for pg in h2h_pages %}
+    <a href="/download/excel/all-h2h?page={{ pg.page }}" class="btn btn-green" style="font-size:.85rem; padding:.3rem .8rem;">
+      Pág {{ pg.page }} · {{ pg.first }} → {{ pg.last }} ({{ pg.players|length }} players, {{ pg.matches }} partidas)
+    </a>
+    {% else %}
+    <span style="color:var(--muted);">Nenhuma partida coletada ainda.</span>
+    {% endfor %}
+  </div>
 </div>
 
 <!-- Formulário de seleção -->
