@@ -441,7 +441,10 @@ def build_excel_all_h2h(matches_by_player) -> bytes:
     matches_by_player: {nickname: [Match, ...]} (só jogos em que ele foi a casa).
     - Resultado do ponto de vista do player da casa: Vitória / Derrota / Empate
     - Linha inteira verde (vitória), vermelha (derrota) ou amarela (empate)
-    - Texto centralizado; bloco de médias (só do player da casa) em L:N
+    - Texto centralizado; filtro automático nos cabeçalhos (A:J)
+    - Bloco de médias do player da casa em L:N e, abaixo (a partir da linha 15),
+      um bloco azul por adversário: média de gols da partida (os dois players)
+      e vitórias/derrotas/empates sempre do ponto de vista do player da aba
     """
     from openpyxl import Workbook as WB
     from openpyxl.cell import WriteOnlyCell
@@ -452,6 +455,7 @@ def build_excel_all_h2h(matches_by_player) -> bytes:
     F_LOSE = PatternFill("solid", fgColor="FF0000")
     F_DRAW = PatternFill("solid", fgColor="FFFF00")
     F_HDR  = PatternFill("solid", fgColor="D9D9D9")
+    F_BLUE = PatternFill("solid", fgColor="8EA9DB")
     FT     = Font(name="Calibri", size=11)
     FT_B   = Font(name="Calibri", size=11, bold=True)
     CENTER = Alignment(horizontal="center", vertical="center")
@@ -484,6 +488,7 @@ def build_excel_all_h2h(matches_by_player) -> bytes:
         rows = []
         win = lose = draw = 0
         gf = ga = 0
+        opp = {}   # adversário -> contagens (só jogos do player da casa)
         for g in games:
             hs, as_ = g.home_score, g.away_score
             if hs is None or as_ is None:
@@ -499,6 +504,10 @@ def build_excel_all_h2h(matches_by_player) -> bytes:
                 draw += 1
             gf += hs
             ga += as_
+            o = opp.setdefault(g.away_nickname or "?", {"n": 0, "w": 0, "l": 0, "d": 0, "goals": 0})
+            o["n"] += 1
+            o["goals"] += hs + as_          # gols da partida (os dois players)
+            o["w" if hs > as_ else ("l" if hs < as_ else "d")] += 1
             kickoff = (g.kickoff or "")[:16].replace("T", " ")
             rows.append([
                 len(rows) + 1, kickoff, g.season_name or "", g.home_nickname or "",
@@ -521,6 +530,18 @@ def build_excel_all_h2h(matches_by_player) -> bytes:
             9: [("Média de gols sofridos", None, FT, None), (round(ga / n, 2) if n else 0, None, FT, "0.00"), None],
         }
 
+        # ---- blocos azuis por adversário (modelo: começam na linha 15) ----
+        r0 = 14
+        for opp_name in sorted(opp, key=lambda k: k.lower()):
+            o = opp[opp_name]
+            m = o["n"]
+            stats[r0]     = [(f"{nick} x {opp_name}", F_BLUE, FT_B, None), ("Qtd", F_BLUE, FT_B, None), ("Média (%)", F_BLUE, FT_B, None)]
+            stats[r0 + 1] = [("Média de gols", F_BLUE, FT, None), (round(o["goals"] / m, 2), F_BLUE, FT, "0.00"), (None, F_BLUE, FT, None)]
+            stats[r0 + 2] = [("Vitórias", F_BLUE, FT, None), (o["w"], F_BLUE, FT, None), (o["w"] / m, F_BLUE, FT, "0.0%")]
+            stats[r0 + 3] = [("Derrotas", F_BLUE, FT, None), (o["l"], F_BLUE, FT, None), (o["l"] / m, F_BLUE, FT, "0.0%")]
+            stats[r0 + 4] = [("Empates", F_BLUE, FT, None), (o["d"], F_BLUE, FT, None), (o["d"] / m, F_BLUE, FT, "0.0%")]
+            r0 += 6   # 5 linhas do bloco + 1 em branco
+
         def stat_cells(r):
             spec = stats.get(r)
             out = []
@@ -533,10 +554,12 @@ def build_excel_all_h2h(matches_by_player) -> bytes:
                     out.append(cell(v, fill, font, fmt))
             return out
 
+        if n:
+            ws.auto_filter.ref = f"A1:J{n + 1}"
         # cabeçalho (linha 1)
         ws.append([cell(h, F_HDR, FT_B) for h in headers] + [None] + stat_cells(0))
         # linhas seguintes: dados e/ou bloco de médias
-        total_rows = max(n, 9)
+        total_rows = max(n, max(stats))
         for r in range(1, total_rows + 1):
             if r <= n:
                 *vals, fill = rows[r - 1]
