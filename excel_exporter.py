@@ -437,14 +437,17 @@ def _safe_sheet_name(name, used):
 
 def build_excel_all_h2h(matches_by_player) -> bytes:
     """
-    Planilha de confrontos: UMA ABA POR PLAYER DA CASA.
-    matches_by_player: {nickname: [Match, ...]} (só jogos em que ele foi a casa).
-    - Resultado do ponto de vista do player da casa: Vitória / Derrota / Empate
-    - Linha inteira verde (vitória), vermelha (derrota) ou amarela (empate)
-    - Texto centralizado; filtro automático nos cabeçalhos (A:J)
-    - Bloco de médias do player da casa em L:N e, abaixo (a partir da linha 15),
-      um bloco azul por adversário: média de gols da partida (os dois players)
-      e vitórias/derrotas/empates sempre do ponto de vista do player da aba
+    Planilha de confrontos.
+    matches_by_player: {nickname: [Match, ...]} (só jogos em que o player foi a casa).
+
+    Abas (nesta ordem):
+      1. "Resumo Players"     -> 1 linha por player da casa (tabela plana)
+      2. "Resumo Confrontos"  -> 1 linha por player da casa x adversário (tabela plana)
+      3. Uma aba por player da casa, SÓ com a tabela de jogos (colunas A:J):
+         resultado do ponto de vista do player da casa (Vitória/Derrota/Empate),
+         linha inteira verde/vermelha/amarela, texto centralizado, filtro nos cabeçalhos.
+    Médias: média de gols da partida = gols dos dois players somados; as médias de
+    cada player/adversário usam apenas os jogos em que o player da aba foi a casa.
     """
     from openpyxl import Workbook as WB
     from openpyxl.cell import WriteOnlyCell
@@ -455,120 +458,102 @@ def build_excel_all_h2h(matches_by_player) -> bytes:
     F_LOSE = PatternFill("solid", fgColor="FF0000")
     F_DRAW = PatternFill("solid", fgColor="FFFF00")
     F_HDR  = PatternFill("solid", fgColor="D9D9D9")
-    F_BLUE = PatternFill("solid", fgColor="8EA9DB")
     FT     = Font(name="Calibri", size=11)
     FT_B   = Font(name="Calibri", size=11, bold=True)
     CENTER = Alignment(horizontal="center", vertical="center")
 
-    headers = ["#", "Data", "Temporada", "Player Casa", "Time Casa",
-               "Gols Casa", "Gols Visit.", "Player Visitante", "Time Visitante", "Resultado"]
-    widths = [6, 17, 28, 16, 18, 10, 11, 16, 18, 12, 3, 26, 12, 12]
+    def mk(ws, v, fill=None, font=FT, fmt=None):
+        c = WriteOnlyCell(ws, value=v)
+        c.font = font
+        c.alignment = CENTER
+        if fill is not None:
+            c.fill = fill
+        if fmt:
+            c.number_format = fmt
+        return c
 
-    used = set()
-    wrote_any = False
-
-    for nick, games in matches_by_player.items():
-        ws = wb.create_sheet(_safe_sheet_name(nick, used))
-        wrote_any = True
+    def set_widths(ws, widths):
         for i, w in enumerate(widths, 1):
             ws.column_dimensions[get_column_letter(i)].width = w
-        ws.freeze_panes = "A2"
 
-        def cell(v, fill=None, font=FT, fmt=None):
-            c = WriteOnlyCell(ws, value=v)
-            c.font = font
-            c.alignment = CENTER
-            if fill is not None:
-                c.fill = fill
-            if fmt:
-                c.number_format = fmt
-            return c
-
-        # ---- linhas de dados + contagem de resultados (só player da casa) ----
+    # ---- passo 1: agrega os jogos (só quando o player foi a casa) ----
+    data = []   # (nick, linhas_da_tabela, totais, adversarios)
+    for nick, games in matches_by_player.items():
         rows = []
-        win = lose = draw = 0
-        gf = ga = 0
-        opp = {}   # adversário -> contagens (só jogos do player da casa)
+        tot = {"n": 0, "w": 0, "l": 0, "d": 0, "gf": 0, "ga": 0}
+        opp = {}
         for g in games:
             hs, as_ = g.home_score, g.away_score
             if hs is None or as_ is None:
                 continue
             if hs > as_:
-                res, fill = "Vitória", F_WIN
-                win += 1
+                res, fill, k = "Vitória", F_WIN, "w"
             elif hs < as_:
-                res, fill = "Derrota", F_LOSE
-                lose += 1
+                res, fill, k = "Derrota", F_LOSE, "l"
             else:
-                res, fill = "Empate", F_DRAW
-                draw += 1
-            gf += hs
-            ga += as_
-            o = opp.setdefault(g.away_nickname or "?", {"n": 0, "w": 0, "l": 0, "d": 0, "goals": 0})
-            o["n"] += 1
-            o["goals"] += hs + as_          # gols da partida (os dois players)
-            o["w" if hs > as_ else ("l" if hs < as_ else "d")] += 1
+                res, fill, k = "Empate", F_DRAW, "d"
+            o = opp.setdefault(g.away_nickname or "?",
+                               {"n": 0, "w": 0, "l": 0, "d": 0, "gf": 0, "ga": 0})
+            for t in (tot, o):
+                t["n"] += 1
+                t[k] += 1
+                t["gf"] += hs
+                t["ga"] += as_
             kickoff = (g.kickoff or "")[:16].replace("T", " ")
-            rows.append([
-                len(rows) + 1, kickoff, g.season_name or "", g.home_nickname or "",
-                g.home_team or "", hs, as_, g.away_nickname or "",
-                g.away_team or "", res,
-            ] + [fill])  # último item = cor da linha
-        n = len(rows)
+            rows.append(([len(rows) + 1, kickoff, g.season_name or "", g.home_nickname or "",
+                          g.home_team or "", hs, as_, g.away_nickname or "",
+                          g.away_team or "", res], fill))
+        data.append((nick, rows, tot, opp))
 
-        # ---- bloco de médias (L:N) ----
-        def pct(x):
-            return (x / n) if n else 0
-        stats = {
-            0: [("Player casa", F_HDR, FT_B, None), (nick, F_HDR, FT_B, None), None],
-            1: [("Jogos como casa", None, FT, None), (n, None, FT, None), None],
-            3: [("Resultado", F_HDR, FT_B, None), ("Qtd", F_HDR, FT_B, None), ("Média (%)", F_HDR, FT_B, None)],
-            4: [("Vitórias", F_WIN, FT, None), (win, F_WIN, FT, None), (pct(win), F_WIN, FT, "0.0%")],
-            5: [("Derrotas", F_LOSE, FT, None), (lose, F_LOSE, FT, None), (pct(lose), F_LOSE, FT, "0.0%")],
-            6: [("Empates", F_DRAW, FT, None), (draw, F_DRAW, FT, None), (pct(draw), F_DRAW, FT, "0.0%")],
-            8: [("Média de gols marcados", None, FT, None), (round(gf / n, 2) if n else 0, None, FT, "0.00"), None],
-            9: [("Média de gols sofridos", None, FT, None), (round(ga / n, 2) if n else 0, None, FT, "0.00"), None],
-        }
+    STAT_HDR = ["Jogos", "Vitórias", "Derrotas", "Empates",
+                "Vitórias (%)", "Derrotas (%)", "Empates (%)",
+                "Média gols partida", "Média gols player casa", "Média gols adversário"]
+    STAT_FMT = [None, None, None, None, "0.0%", "0.0%", "0.0%", "0.00", "0.00", "0.00"]
 
-        # ---- blocos azuis por adversário (modelo: começam na linha 15) ----
-        r0 = 14
-        for opp_name in sorted(opp, key=lambda k: k.lower()):
-            o = opp[opp_name]
-            m = o["n"]
-            stats[r0]     = [(f"{nick} x {opp_name}", F_BLUE, FT_B, None), ("Qtd", F_BLUE, FT_B, None), ("Média (%)", F_BLUE, FT_B, None)]
-            stats[r0 + 1] = [("Média de gols", F_BLUE, FT, None), (round(o["goals"] / m, 2), F_BLUE, FT, "0.00"), (None, F_BLUE, FT, None)]
-            stats[r0 + 2] = [("Vitórias", F_BLUE, FT, None), (o["w"], F_BLUE, FT, None), (o["w"] / m, F_BLUE, FT, "0.0%")]
-            stats[r0 + 3] = [("Derrotas", F_BLUE, FT, None), (o["l"], F_BLUE, FT, None), (o["l"] / m, F_BLUE, FT, "0.0%")]
-            stats[r0 + 4] = [("Empates", F_BLUE, FT, None), (o["d"], F_BLUE, FT, None), (o["d"] / m, F_BLUE, FT, "0.0%")]
-            r0 += 6   # 5 linhas do bloco + 1 em branco
+    def stat_values(t):
+        n = t["n"]
+        return [n, t["w"], t["l"], t["d"], t["w"] / n, t["l"] / n, t["d"] / n,
+                round((t["gf"] + t["ga"]) / n, 2), round(t["gf"] / n, 2), round(t["ga"] / n, 2)]
 
-        def stat_cells(r):
-            spec = stats.get(r)
-            out = []
-            for i in range(3):
-                s = spec[i] if spec else None
-                if s is None:
-                    out.append(None)
-                else:
-                    v, fill, font, fmt = s
-                    out.append(cell(v, fill, font, fmt))
-            return out
+    used = set()
+    summ = [d for d in data if d[2]["n"]]
 
-        if n:
-            ws.auto_filter.ref = f"A1:J{n + 1}"
-        # cabeçalho (linha 1)
-        ws.append([cell(h, F_HDR, FT_B) for h in headers] + [None] + stat_cells(0))
-        # linhas seguintes: dados e/ou bloco de médias
-        total_rows = max(n, max(stats))
-        for r in range(1, total_rows + 1):
-            if r <= n:
-                *vals, fill = rows[r - 1]
-                left = [cell(v, fill) for v in vals]
-            else:
-                left = [None] * 10
-            ws.append(left + [None] + stat_cells(r))
+    # ---- abas de resumo (tabelas planas, sem células mescladas nem linhas em branco) ----
+    if summ:
+        ws_p = wb.create_sheet(_safe_sheet_name("Resumo Players", used))
+        set_widths(ws_p, [18] + [14, 12, 12, 12, 13, 13, 13, 19, 23, 23][:10])
+        ws_p.freeze_panes = "B2"
+        ws_p.auto_filter.ref = f"A1:K{len(summ) + 1}"
+        ws_p.append([mk(ws_p, h, F_HDR, FT_B) for h in ["Player Casa"] + STAT_HDR])
+        for nick, rows, tot, opp in summ:
+            ws_p.append([mk(ws_p, nick)] +
+                        [mk(ws_p, v, fmt=f) for v, f in zip(stat_values(tot), STAT_FMT)])
 
-    if not wrote_any:
+        n_conf = sum(len(d[3]) for d in summ)
+        ws_c = wb.create_sheet(_safe_sheet_name("Resumo Confrontos", used))
+        set_widths(ws_c, [18, 18, 8, 10, 10, 10, 13, 13, 13, 19, 23, 23])
+        ws_c.freeze_panes = "C2"
+        ws_c.auto_filter.ref = f"A1:L{n_conf + 1}"
+        ws_c.append([mk(ws_c, h, F_HDR, FT_B) for h in ["Player Casa", "Adversário"] + STAT_HDR])
+        for nick, rows, tot, opp in summ:
+            for opp_name in sorted(opp, key=lambda k: k.lower()):
+                ws_c.append([mk(ws_c, nick), mk(ws_c, opp_name)] +
+                            [mk(ws_c, v, fmt=f) for v, f in zip(stat_values(opp[opp_name]), STAT_FMT)])
+
+    # ---- uma aba por player da casa: SÓ a tabela de jogos (A:J) ----
+    headers = ["#", "Data", "Temporada", "Player Casa", "Time Casa",
+               "Gols Casa", "Gols Visit.", "Player Visitante", "Time Visitante", "Resultado"]
+    for nick, rows, tot, opp in data:
+        ws = wb.create_sheet(_safe_sheet_name(nick, used))
+        set_widths(ws, [6, 17, 28, 16, 18, 10, 11, 16, 18, 12])
+        ws.freeze_panes = "A2"
+        if rows:
+            ws.auto_filter.ref = f"A1:J{len(rows) + 1}"
+        ws.append([mk(ws, h, F_HDR, FT_B) for h in headers])
+        for vals, fill in rows:
+            ws.append([mk(ws, v, fill) for v in vals])
+
+    if not data:
         ws = wb.create_sheet("Sem dados")
         ws.append(["Nenhuma partida coletada."])
 
